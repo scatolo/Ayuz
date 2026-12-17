@@ -21,13 +21,17 @@ use relm4::prelude::*;
 use rust_i18n::t;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SharedVolumeState {
     volume: i32,
     muted: bool,
     last_local_write: Option<Instant>,
+    mic_available: bool,
+    mic_muted: bool,
+    mic_led_on: Option<bool>,
+    last_local_mic_write: Option<Instant>,
 }
 
 impl SharedVolumeState {
@@ -39,27 +43,61 @@ impl SharedVolumeState {
     fn differs_from(&self, vol: f64, muted: bool) -> bool {
         (self.volume, self.muted) != (vol.round() as i32, muted)
     }
+
+    fn in_mic_cooldown(&self, now: Instant, cooldown: Duration) -> bool {
+        self.last_local_mic_write
+            .is_some_and(|t| now.saturating_duration_since(t) < cooldown)
+    }
+
+    fn mic_differs_from(&self, available: bool, muted: bool, led_on: Option<bool>) -> bool {
+        (self.mic_available, self.mic_muted, self.mic_led_on) != (available, muted, led_on)
+    }
 }
 
 enum VolumeCmd {
     SetVolume(i32),
     ToggleMute,
+    SetMicMute(bool),
+}
+
+/// Formats the microphone mute row subtitle based on source availability and `platform::micmute` LED state.
+pub(crate) fn format_mic_subtitle(available: bool, muted: bool, led_on: Option<bool>) -> String {
+    if !available {
+        return t!("audio_mic_unavailable").to_string();
+    }
+    match (muted, led_on) {
+        (true, Some(true)) => t!("audio_mic_status_muted_led").to_string(),
+        (true, _) => t!("audio_mic_status_muted").to_string(),
+        (false, Some(false)) => t!("audio_mic_status_active_led").to_string(),
+        (false, _) => t!("audio_mic_status_active").to_string(),
+    }
 }
 
 pub struct VolumeModel {
     volume: f64,
     muted: bool,
+    mic_available: bool,
+    mic_muted: bool,
+    mic_led_on: Option<bool>,
     shared: Arc<Mutex<SharedVolumeState>>,
     cmd_tx: mpsc::UnboundedSender<VolumeCmd>,
+    polling_tx: watch::Sender<bool>,
 }
 
 #[derive(Debug)]
 pub enum VolumeMsg {
     SetVolume(f64),
     ToggleMute,
+    SetMicMute(bool),
     UpdateUi { vol: f64, muted: bool },
+    UpdateMicUi {
+        available: bool,
+        muted: bool,
+        led_on: Option<bool>,
+    },
     LoadProfile(f64),
     Refresh,
+    SetPollingActive(bool),
 }
 
 // SimpleComponent is intentional here: volume control needs no async CommandOutput or
@@ -113,6 +151,24 @@ impl SimpleComponent for VolumeModel {
                     set_width_chars: 5,
                 },
             },
+
+            add = &adw::SwitchRow {
+                set_title: &t!("audio_mic_mute_title"),
+                #[watch]
+                set_subtitle: &gtk::glib::markup_escape_text(&format_mic_subtitle(
+                    model.mic_available,
+                    model.mic_muted,
+                    model.mic_led_on,
+                )),
+                #[watch]
+                set_sensitive: model.mic_available,
+                #[watch]
+                #[block_signal(mic_handler)]
+                set_active: model.mic_muted,
+                connect_active_notify[sender] => move |sw| {
+                    sender.input(VolumeMsg::SetMicMute(sw.is_active()));
+                } @mic_handler,
+            },
         }
     }
 
@@ -125,24 +181,44 @@ impl SimpleComponent for VolumeModel {
             volume: 100,
             muted: false,
             last_local_write: None,
+            mic_available: false,
+            mic_muted: false,
+            mic_led_on: None,
+            last_local_mic_write: None,
         }));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (polling_tx, polling_rx) = watch::channel(false);
 
         tokio::spawn(volume_cmd_worker(cmd_rx, Arc::clone(&shared)));
 
         let sender_clone = sender.clone();
         tokio::spawn(async move {
-            let (vol, muted) = read_current_volume().await.unwrap_or((100.0, false));
+            let (vol_res, mic_res) =
+                tokio::join!(read_current_volume(), read_current_mic_state());
+            let (vol, muted) = vol_res.unwrap_or((100.0, false));
             sender_clone.input(VolumeMsg::UpdateUi { vol, muted });
+            sender_clone.input(VolumeMsg::UpdateMicUi {
+                available: mic_res.0,
+                muted: mic_res.1,
+                led_on: mic_res.2,
+            });
         });
 
-        tokio::spawn(start_volume_listener(sender.clone(), Arc::clone(&shared)));
+        tokio::spawn(start_volume_listener(
+            sender.clone(),
+            Arc::clone(&shared),
+            polling_rx,
+        ));
 
         let model = VolumeModel {
             volume: 100.0,
             muted: false,
+            mic_available: false,
+            mic_muted: false,
+            mic_led_on: None,
             shared,
             cmd_tx,
+            polling_tx,
         };
         let widgets = view_output!();
         ComponentParts { model, widgets }
@@ -198,6 +274,45 @@ impl SimpleComponent for VolumeModel {
                 }
                 let _ = self.cmd_tx.send(VolumeCmd::ToggleMute);
             }
+            VolumeMsg::SetMicMute(muted) => {
+                if !self.mic_available || muted == self.mic_muted {
+                    return;
+                }
+                self.mic_muted = muted;
+                if self.mic_led_on.is_some() {
+                    self.mic_led_on = Some(muted);
+                }
+                {
+                    let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.mic_muted = muted;
+                    if s.mic_led_on.is_some() {
+                        s.mic_led_on = Some(muted);
+                    }
+                    s.last_local_mic_write = Some(Instant::now());
+                }
+                let _ = self.cmd_tx.send(VolumeCmd::SetMicMute(muted));
+            }
+            VolumeMsg::UpdateMicUi {
+                available,
+                muted,
+                led_on,
+            } => {
+                {
+                    let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.mic_available = available;
+                    s.mic_muted = muted;
+                    s.mic_led_on = led_on;
+                }
+                if available == self.mic_available
+                    && muted == self.mic_muted
+                    && led_on == self.mic_led_on
+                {
+                    return;
+                }
+                self.mic_available = available;
+                self.mic_muted = muted;
+                self.mic_led_on = led_on;
+            }
             VolumeMsg::LoadProfile(vol) => {
                 if !vol.is_finite() {
                     return;
@@ -220,8 +335,25 @@ impl SimpleComponent for VolumeModel {
             VolumeMsg::Refresh => {
                 let sender = sender.clone();
                 tokio::spawn(async move {
-                    if let Some((vol, muted)) = read_current_volume().await {
+                    let (vol_res, mic_res) =
+                        tokio::join!(read_current_volume(), read_current_mic_state());
+                    if let Some((vol, muted)) = vol_res {
                         sender.input(VolumeMsg::UpdateUi { vol, muted });
+                    }
+                    sender.input(VolumeMsg::UpdateMicUi {
+                        available: mic_res.0,
+                        muted: mic_res.1,
+                        led_on: mic_res.2,
+                    });
+                });
+            }
+            VolumeMsg::SetPollingActive(active) => {
+                let _ = self.polling_tx.send_if_modified(|cur| {
+                    if *cur == active {
+                        false
+                    } else {
+                        *cur = active;
+                        true
                     }
                 });
             }
@@ -264,16 +396,27 @@ async fn apply_volume_cmd(cmd: VolumeCmd, shared: &Mutex<SharedVolumeState>) {
                 ])
                 .status()
                 .await;
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.last_local_write = Some(Instant::now());
         }
         VolumeCmd::ToggleMute => {
             let _ = tokio::process::Command::new("wpctl")
                 .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
                 .status()
                 .await;
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.last_local_write = Some(Instant::now());
+        }
+        VolumeCmd::SetMicMute(muted) => {
+            let arg = if muted { "1" } else { "0" };
+            let _ = tokio::process::Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", arg])
+                .status()
+                .await;
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.last_local_mic_write = Some(Instant::now());
         }
     }
-    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-    s.last_local_write = Some(Instant::now());
 }
 
 enum ReadVolumeStatus {
@@ -327,9 +470,30 @@ async fn read_current_volume() -> Option<(f64, bool)> {
     }
 }
 
+async fn read_current_mic_state() -> (bool, bool, Option<bool>) {
+    let led_fut = tokio::task::spawn_blocking(crate::sys_paths::read_micmute_led_state);
+    let wpctl_fut = tokio::process::Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+        .output();
+    let (led_res, wpctl_res) = tokio::join!(led_fut, wpctl_fut);
+    let led_on = led_res.ok().flatten();
+    let (available, muted) = match wpctl_res {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            match parse_wpctl_volume(&text) {
+                Some((_, muted)) => (true, muted),
+                None => (false, false),
+            }
+        }
+        _ => (false, false),
+    };
+    (available, muted, led_on)
+}
+
 async fn start_volume_listener(
     sender: relm4::ComponentSender<VolumeModel>,
     shared: Arc<Mutex<SharedVolumeState>>,
+    polling_rx: watch::Receiver<bool>,
 ) {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -362,52 +526,95 @@ async fn start_volume_listener(
                         }
                     }
                 }
-                if let Some((vol, muted)) = read_current_volume().await {
+                let (vol_res, mic_res) =
+                    tokio::join!(read_current_volume(), read_current_mic_state());
+                if let Some((vol, muted)) = vol_res {
                     debounce_sender.input(VolumeMsg::UpdateUi { vol, muted });
                 }
+                debounce_sender.input(VolumeMsg::UpdateMicUi {
+                    available: mic_res.0,
+                    muted: mic_res.1,
+                    led_on: mic_res.2,
+                });
             }
         });
 
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if line.contains("'change'") && (line.contains("sink") || line.contains("server")) {
+            if line.contains("'change'")
+                && (line.contains("sink") || line.contains("source") || line.contains("server"))
+            {
                 let _ = tx.try_send(());
             }
         }
         let _ = child.wait().await;
     }
 
-    poll_volume_loop(sender, shared).await;
+    poll_volume_loop(sender, shared, polling_rx).await;
 }
 
 async fn poll_volume_loop(
     sender: relm4::ComponentSender<VolumeModel>,
     shared: Arc<Mutex<SharedVolumeState>>,
+    mut polling_rx: watch::Receiver<bool>,
 ) {
     const POLL_INTERVAL: Duration = Duration::from_secs(1);
     const LOCAL_WRITE_COOLDOWN: Duration = Duration::from_millis(500);
 
     loop {
-        tokio::time::sleep(POLL_INTERVAL).await;
-        let in_cooldown = {
-            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            s.in_cooldown(Instant::now(), LOCAL_WRITE_COOLDOWN)
-        };
-        if in_cooldown {
-            continue;
+        while !*polling_rx.borrow_and_update() {
+            if polling_rx.changed().await.is_err() {
+                return;
+            }
         }
-        match read_current_volume_status().await {
-            ReadVolumeStatus::Ok(vol, muted) => {
-                let changed = {
-                    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    s.differs_from(vol, muted)
-                };
-                if changed {
-                    sender.input(VolumeMsg::UpdateUi { vol, muted });
+
+        let (in_cooldown, in_mic_cooldown) = {
+            let now = Instant::now();
+            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                s.in_cooldown(now, LOCAL_WRITE_COOLDOWN),
+                s.in_mic_cooldown(now, LOCAL_WRITE_COOLDOWN),
+            )
+        };
+
+        if !in_cooldown {
+            match read_current_volume_status().await {
+                ReadVolumeStatus::Ok(vol, muted) => {
+                    let changed = {
+                        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        s.differs_from(vol, muted)
+                    };
+                    if changed {
+                        sender.input(VolumeMsg::UpdateUi { vol, muted });
+                    }
+                }
+                ReadVolumeStatus::BinaryMissing => return,
+                ReadVolumeStatus::TransientError => {}
+            }
+        }
+
+        if !in_mic_cooldown {
+            let (available, muted, led_on) = read_current_mic_state().await;
+            let changed = {
+                let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                s.mic_differs_from(available, muted, led_on)
+            };
+            if changed {
+                sender.input(VolumeMsg::UpdateMicUi {
+                    available,
+                    muted,
+                    led_on,
+                });
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            res = polling_rx.changed() => {
+                if res.is_err() {
+                    return;
                 }
             }
-            ReadVolumeStatus::BinaryMissing => return,
-            ReadVolumeStatus::TransientError => {}
         }
     }
 }
@@ -451,13 +658,48 @@ mod tests {
             volume: 80,
             muted: false,
             last_local_write: Some(now),
+            mic_available: true,
+            mic_muted: false,
+            mic_led_on: Some(false),
+            last_local_mic_write: Some(now),
         };
         assert!(!state.differs_from(80.0, false));
         assert!(state.differs_from(50.0, false));
         assert!(state.differs_from(80.0, true));
 
+        assert!(!state.mic_differs_from(true, false, Some(false)));
+        assert!(state.mic_differs_from(true, true, Some(false)));
+        assert!(state.mic_differs_from(false, false, Some(false)));
+        assert!(state.mic_differs_from(true, false, Some(true)));
+
         let cooldown = Duration::from_millis(500);
         assert!(state.in_cooldown(now + Duration::from_millis(100), cooldown));
         assert!(!state.in_cooldown(now + Duration::from_millis(600), cooldown));
+        assert!(state.in_mic_cooldown(now + Duration::from_millis(100), cooldown));
+        assert!(!state.in_mic_cooldown(now + Duration::from_millis(600), cooldown));
+    }
+
+    #[test]
+    fn test_format_mic_subtitle() {
+        assert_eq!(
+            format_mic_subtitle(false, false, None),
+            t!("audio_mic_unavailable").to_string()
+        );
+        assert_eq!(
+            format_mic_subtitle(true, true, Some(true)),
+            t!("audio_mic_status_muted_led").to_string()
+        );
+        assert_eq!(
+            format_mic_subtitle(true, true, None),
+            t!("audio_mic_status_muted").to_string()
+        );
+        assert_eq!(
+            format_mic_subtitle(true, false, Some(false)),
+            t!("audio_mic_status_active_led").to_string()
+        );
+        assert_eq!(
+            format_mic_subtitle(true, false, None),
+            t!("audio_mic_status_active").to_string()
+        );
     }
 }

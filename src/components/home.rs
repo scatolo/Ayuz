@@ -179,10 +179,16 @@ fn format_battery_card(tel: Option<&BatteryTelemetry>) -> String {
     let Some(pct) = tel.capacity_percent else {
         return "N/A".to_string();
     };
-    match tel.power_watts {
-        Some(w) if w >= 0.1 => format!("{pct}% · {w:.1} W"),
-        _ => format!("{pct}%"),
+    let mut parts = vec![format!("{pct}%")];
+    if let Some(w) = tel.power_watts
+        && w >= 0.1
+    {
+        parts.push(format!("{w:.1} W"));
     }
+    if let Some(mins) = tel.time_remaining_mins {
+        parts.push(format!("~{}", format_duration_hm(mins)));
+    }
+    parts.join(" · ")
 }
 
 async fn read_cpu_stat_sample() -> Option<CpuStatSample> {
@@ -257,20 +263,12 @@ async fn fetch_metrics(
         })
         .unwrap_or_else(|_| "N/A".to_string());
 
-    let disk = tokio::process::Command::new("df")
-        .args(["-h", "/"])
-        .output()
+    let disk = tokio::task::spawn_blocking(read_root_disk_usage_percent)
         .await
-        .map(|o| {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            stdout
-                .lines()
-                .nth(1)
-                .and_then(|line| line.split_whitespace().nth(4))
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "N/A".to_string())
-        })
-        .unwrap_or_else(|_| "N/A".to_string());
+        .ok()
+        .flatten()
+        .map(|p| format!("{p}%"))
+        .unwrap_or_else(|| "N/A".to_string());
 
     let fan = tokio::task::spawn_blocking(read_fan_rpm_telemetry)
         .await
@@ -1030,6 +1028,7 @@ mod tests {
             power_watts: Some(10.0),
             health_percent: None,
             cycle_count: None,
+            time_remaining_mins: None,
         };
         assert_eq!(format_battery_card(Some(&no_cap)), "N/A");
 
@@ -1039,8 +1038,22 @@ mod tests {
             power_watts: Some(11.813),
             health_percent: Some(93.5),
             cycle_count: Some(38),
+            time_remaining_mins: None,
         };
         assert_eq!(format_battery_card(Some(&with_watts)), "80% · 11.8 W");
+
+        let with_eta = BatteryTelemetry {
+            capacity_percent: Some(44),
+            status: Some("Discharging".to_string()),
+            power_watts: Some(6.0),
+            health_percent: Some(91.0),
+            cycle_count: Some(55),
+            time_remaining_mins: Some(300),
+        };
+        assert_eq!(
+            format_battery_card(Some(&with_eta)),
+            "44% · 6.0 W · ~5h 00m"
+        );
 
         let idle_watts = BatteryTelemetry {
             capacity_percent: Some(100),
@@ -1048,6 +1061,7 @@ mod tests {
             power_watts: Some(0.02),
             health_percent: None,
             cycle_count: None,
+            time_remaining_mins: None,
         };
         assert_eq!(format_battery_card(Some(&idle_watts)), "100%");
     }

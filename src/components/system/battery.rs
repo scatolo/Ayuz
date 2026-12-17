@@ -26,9 +26,101 @@ use rust_i18n::t;
 use crate::services::commands::pkexec_write_sysfs;
 use crate::services::config::AppConfig;
 use crate::services::dbus;
-use crate::sys_paths::{BatteryTelemetry, SYS_MEM_SLEEP, read_battery_telemetry};
+use crate::sys_paths::{
+    BatteryTelemetry, SYS_MEM_SLEEP, format_duration_hm, read_battery_telemetry,
+};
 
 const DEFAULT_LIMIT_PRESETS: [u8; 3] = [60, 80, 100];
+const FULL_CHARGE_DURATION_SECS: u64 = 24 * 60 * 60;
+const FULL_CHARGE_POLL_SECS: u64 = 60;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn persist_full_charge_state(deadline: Option<u64>, restore_limit: Option<u8>) {
+    AppConfig::update(|c| {
+        c.full_charge_until_epoch = deadline;
+        c.full_charge_restore_limit = restore_limit;
+    });
+}
+
+/// Evaluation of a persisted temporary 100% full-charge deadline against wall-clock time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullChargeDeadlineState {
+    Inactive,
+    Active { remaining_secs: u64, restore_limit: u8 },
+    Expired { restore_limit: u8 },
+}
+
+/// Evaluates a persisted `full_charge_until_epoch` deadline against `now_epoch`.
+pub fn evaluate_full_charge_deadline(
+    now_epoch: u64,
+    deadline_epoch: Option<u64>,
+    restore_limit: Option<u8>,
+) -> FullChargeDeadlineState {
+    let Some(deadline) = deadline_epoch else {
+        return FullChargeDeadlineState::Inactive;
+    };
+    let restore = restore_limit
+        .filter(|&v| (20..100).contains(&v))
+        .unwrap_or(80);
+    if now_epoch >= deadline {
+        FullChargeDeadlineState::Expired {
+            restore_limit: restore,
+        }
+    } else {
+        FullChargeDeadlineState::Active {
+            remaining_secs: deadline - now_epoch,
+            restore_limit: restore,
+        }
+    }
+}
+
+/// Formats the subtitle for the temporary 100% full-charge `SwitchRow`.
+pub fn format_full_charge_subtitle(remaining_secs: Option<u64>, restore_limit: u8) -> String {
+    match remaining_secs {
+        Some(secs) => {
+            let mins = secs.div_ceil(60).min(u32::MAX as u64) as u32;
+            t!(
+                "battery_full_charge_active_subtitle",
+                limit = restore_limit.to_string(),
+                time = format_duration_hm(mins)
+            )
+            .to_string()
+        }
+        None => t!("battery_full_charge_subtitle").to_string(),
+    }
+}
+
+async fn run_full_charge_watcher(
+    deadline_epoch: u64,
+    mut rx: tokio::sync::oneshot::Receiver<()>,
+    out: relm4::Sender<BatteryCommandOutput>,
+) {
+    loop {
+        let now = now_unix_secs();
+        if now >= deadline_epoch {
+            out.emit(BatteryCommandOutput::TimerElapsed);
+            return;
+        }
+        let sleep_secs = (deadline_epoch - now).clamp(1, FULL_CHARGE_POLL_SECS);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {
+                let now_after = now_unix_secs();
+                if now_after >= deadline_epoch {
+                    out.emit(BatteryCommandOutput::TimerElapsed);
+                    return;
+                }
+                out.emit(BatteryCommandOutput::FullChargeTick(deadline_epoch - now_after));
+            }
+            _ = &mut rx => return,
+        }
+    }
+}
 
 /// Builds sorted, deduplicated charge-limit presets (`60`, `80`, `100` plus an optional firmware value).
 pub fn build_limit_presets(init_val: Option<u8>) -> Vec<u8> {
@@ -60,6 +152,23 @@ pub fn format_battery_summary(tel: Option<&BatteryTelemetry>) -> String {
 
     if let Some(watts) = tel.power_watts {
         parts.push(format!("{watts:.1} W"));
+    }
+
+    if let Some(mins) = tel.time_remaining_mins {
+        let formatted = format_duration_hm(mins);
+        if tel
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("charging"))
+        {
+            parts.push(t!("battery_status_eta_charging", time = formatted).to_string());
+        } else if tel
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("discharging"))
+        {
+            parts.push(t!("battery_status_eta_discharging", time = formatted).to_string());
+        }
     }
 
     if let Some(health) = tel.health_percent {
@@ -101,6 +210,10 @@ pub struct BatteryModel {
     suppress_signals: Rc<Cell<bool>>,
     /// Cancels the 24-hour full-charge revert timer when the user turns off full-charge mode early.
     timer_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Persisted wall-clock Unix epoch deadline for the temporary 100% full-charge timer.
+    full_charge_deadline_epoch: Option<u64>,
+    /// Remaining seconds until the temporary 100% full-charge timer expires.
+    full_charge_remaining_secs: Option<u64>,
 }
 
 impl BatteryModel {
@@ -118,6 +231,58 @@ impl BatteryModel {
             .set_model(Some(&gtk4::StringList::new(&str_refs)));
         self.limit_combo.set_selected(selected_idx);
         self.suppress_signals.set(false);
+    }
+
+    fn clear_full_charge_timer(&mut self) {
+        if let Some(cancel) = self.timer_cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.full_charge_active = false;
+        self.full_charge_deadline_epoch = None;
+        self.full_charge_remaining_secs = None;
+        persist_full_charge_state(None, None);
+    }
+
+    fn spawn_full_charge_watcher(&mut self, deadline_epoch: u64, sender: &ComponentSender<Self>) {
+        if let Some(cancel) = self.timer_cancel.take() {
+            let _ = cancel.send(());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        self.timer_cancel = Some(tx);
+        sender.command(move |out, shutdown| {
+            shutdown
+                .register(run_full_charge_watcher(deadline_epoch, rx, out))
+                .drop_on_shutdown()
+        });
+    }
+
+    fn trigger_full_charge_revert(&mut self, sender: &ComponentSender<Self>) {
+        let prev_limit = self.charge_limit;
+        let prev_saved = self.saved_limit;
+        let prev_deadline = self.full_charge_deadline_epoch;
+        let prev_remaining = self.full_charge_remaining_secs;
+        let restore = self.saved_limit;
+
+        self.clear_full_charge_timer();
+        self.charge_limit = restore;
+        self.sync_limit_combo();
+        sender.command(move |out, shutdown| {
+            shutdown
+                .register(async move {
+                    match dbus::set_charge_limit(restore).await {
+                        Ok(val) => out.emit(BatteryCommandOutput::ChargeLimitSet(val)),
+                        Err(error) => out.emit(BatteryCommandOutput::ChargeLimitError {
+                            error,
+                            revert_limit: prev_limit,
+                            revert_saved_limit: prev_saved,
+                            revert_full_charge: true,
+                            revert_deadline_epoch: prev_deadline,
+                            revert_remaining_secs: prev_remaining,
+                        }),
+                    }
+                })
+                .drop_on_shutdown()
+        });
     }
 }
 
@@ -160,9 +325,13 @@ pub enum BatteryCommandOutput {
         revert_limit: u8,
         revert_saved_limit: u8,
         revert_full_charge: bool,
+        revert_deadline_epoch: Option<u64>,
+        revert_remaining_secs: Option<u64>,
     },
     /// An error message to forward as a toast notification.
     Error(String),
+    /// Periodic countdown tick for the active 24-hour full-charge mode.
+    FullChargeTick(u64),
     /// Fired after the 24-hour full-charge timer expires, triggering a revert to `saved_limit`.
     TimerElapsed,
     /// Charge limit value read from `asusd` during initialisation.
@@ -220,7 +389,15 @@ impl Component for BatteryModel {
 
             add = &adw::SwitchRow {
                 set_title: &t!("battery_full_charge_title"),
-                set_subtitle: &t!("battery_full_charge_subtitle"),
+                #[watch]
+                set_subtitle: &glib::markup_escape_text(&format_full_charge_subtitle(
+                    if model.full_charge_active {
+                        model.full_charge_remaining_secs
+                    } else {
+                        None
+                    },
+                    model.saved_limit,
+                )),
 
                 #[watch]
                 set_active: model.full_charge_active,
@@ -283,6 +460,8 @@ impl Component for BatteryModel {
             limit_combo,
             suppress_signals,
             timer_cancel: None,
+            full_charge_deadline_epoch: None,
+            full_charge_remaining_secs: None,
         };
         model.sync_limit_combo();
         let widgets = view_output!();
@@ -354,11 +533,10 @@ impl Component for BatteryModel {
                 let prev_limit = self.charge_limit;
                 let prev_saved = self.saved_limit;
                 let prev_full = self.full_charge_active;
+                let prev_deadline = self.full_charge_deadline_epoch;
+                let prev_remaining = self.full_charge_remaining_secs;
 
-                self.full_charge_active = false;
-                if let Some(cancel) = self.timer_cancel.take() {
-                    let _ = cancel.send(());
-                }
+                self.clear_full_charge_timer();
 
                 self.charge_limit = new_limit;
                 if new_limit < 100 {
@@ -375,6 +553,8 @@ impl Component for BatteryModel {
                                     revert_limit: prev_limit,
                                     revert_saved_limit: prev_saved,
                                     revert_full_charge: prev_full,
+                                    revert_deadline_epoch: prev_deadline,
+                                    revert_remaining_secs: prev_remaining,
                                 }),
                             }
                         })
@@ -435,42 +615,39 @@ impl Component for BatteryModel {
                 let prev_limit = self.charge_limit;
                 let prev_saved = self.saved_limit;
                 let prev_full = self.full_charge_active;
-                self.full_charge_active = active;
-
-                if let Some(cancel) = self.timer_cancel.take() {
-                    let _ = cancel.send(());
-                }
+                let prev_deadline = self.full_charge_deadline_epoch;
+                let prev_remaining = self.full_charge_remaining_secs;
 
                 if active {
-                    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-                    self.timer_cancel = Some(tx);
+                    if let Some(cancel) = self.timer_cancel.take() {
+                        let _ = cancel.send(());
+                    }
+                    let deadline = now_unix_secs().saturating_add(FULL_CHARGE_DURATION_SECS);
+                    let restore_limit = self.saved_limit;
+                    self.full_charge_active = true;
+                    self.full_charge_deadline_epoch = Some(deadline);
+                    self.full_charge_remaining_secs = Some(FULL_CHARGE_DURATION_SECS);
+                    persist_full_charge_state(Some(deadline), Some(restore_limit));
 
                     sender.command(move |out, shutdown| {
                         shutdown
                             .register(async move {
                                 match dbus::set_charge_limit(100).await {
-                                    Ok(val) => {
-                                        out.emit(BatteryCommandOutput::ChargeLimitSet(val));
-                                        tokio::select! {
-                                            _ = tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)) => {
-                                                out.emit(BatteryCommandOutput::TimerElapsed);
-                                            }
-                                            _ = rx => {}
-                                        }
-                                    }
-                                    Err(error) => {
-                                        out.emit(BatteryCommandOutput::ChargeLimitError {
-                                            error,
-                                            revert_limit: prev_limit,
-                                            revert_saved_limit: prev_saved,
-                                            revert_full_charge: prev_full,
-                                        });
-                                    }
+                                    Ok(val) => out.emit(BatteryCommandOutput::ChargeLimitSet(val)),
+                                    Err(error) => out.emit(BatteryCommandOutput::ChargeLimitError {
+                                        error,
+                                        revert_limit: prev_limit,
+                                        revert_saved_limit: prev_saved,
+                                        revert_full_charge: prev_full,
+                                        revert_deadline_epoch: prev_deadline,
+                                        revert_remaining_secs: prev_remaining,
+                                    }),
                                 }
                             })
                             .drop_on_shutdown()
                     });
                 } else {
+                    self.clear_full_charge_timer();
                     let restore = self.saved_limit;
                     self.charge_limit = restore;
                     self.sync_limit_combo();
@@ -484,6 +661,8 @@ impl Component for BatteryModel {
                                         revert_limit: prev_limit,
                                         revert_saved_limit: prev_saved,
                                         revert_full_charge: prev_full,
+                                        revert_deadline_epoch: prev_deadline,
+                                        revert_remaining_secs: prev_remaining,
                                     }),
                                 }
                             })
@@ -499,12 +678,10 @@ impl Component for BatteryModel {
                 let prev_limit = self.charge_limit;
                 let prev_saved = self.saved_limit;
                 let prev_full = self.full_charge_active;
+                let prev_deadline = self.full_charge_deadline_epoch;
+                let prev_remaining = self.full_charge_remaining_secs;
 
-                if let Some(cancel) = self.timer_cancel.take() {
-                    let _ = cancel.send(());
-                }
-
-                self.full_charge_active = false;
+                self.clear_full_charge_timer();
                 self.charge_limit = target;
                 if target < 100 {
                     self.saved_limit = target;
@@ -526,6 +703,8 @@ impl Component for BatteryModel {
                                     revert_limit: prev_limit,
                                     revert_saved_limit: prev_saved,
                                     revert_full_charge: prev_full,
+                                    revert_deadline_epoch: prev_deadline,
+                                    revert_remaining_secs: prev_remaining,
                                 }),
                             }
                         })
@@ -533,6 +712,20 @@ impl Component for BatteryModel {
                 });
             }
             BatteryMsg::RefreshStats => {
+                if self.full_charge_active
+                    && let Some(deadline) = self.full_charge_deadline_epoch
+                {
+                    let now = now_unix_secs();
+                    if now >= deadline {
+                        if self.asusd_available {
+                            self.trigger_full_charge_revert(&sender);
+                        } else {
+                            self.clear_full_charge_timer();
+                        }
+                    } else {
+                        self.full_charge_remaining_secs = Some(deadline - now);
+                    }
+                }
                 sender.command(|out, shutdown| {
                     shutdown
                         .register(async move {
@@ -564,11 +757,84 @@ impl Component for BatteryModel {
             }
             BatteryCommandOutput::InitValue(val) => {
                 self.limit_presets = build_limit_presets(Some(val));
+                let cfg = AppConfig::load();
+                let deadline_state = evaluate_full_charge_deadline(
+                    now_unix_secs(),
+                    cfg.full_charge_until_epoch,
+                    cfg.full_charge_restore_limit,
+                );
+                match deadline_state {
+                    FullChargeDeadlineState::Expired { restore_limit } => {
+                        persist_full_charge_state(None, None);
+                        if val >= 100 {
+                            self.saved_limit = restore_limit;
+                            self.charge_limit = restore_limit;
+                            self.full_charge_active = false;
+                            self.full_charge_deadline_epoch = None;
+                            self.full_charge_remaining_secs = None;
+                            self.limit_presets = build_limit_presets(Some(restore_limit));
+                            self.sync_limit_combo();
+                            let _ = sender.output(BatteryOutput::ChargeLimitChanged {
+                                limit: restore_limit,
+                                asusd_available: self.asusd_available,
+                            });
+                            sender.command(move |out, shutdown| {
+                                shutdown
+                                    .register(async move {
+                                        match dbus::set_charge_limit(restore_limit).await {
+                                            Ok(applied) => out.emit(
+                                                BatteryCommandOutput::ChargeLimitSet(applied),
+                                            ),
+                                            Err(error) => out.emit(
+                                                BatteryCommandOutput::ChargeLimitError {
+                                                    error,
+                                                    revert_limit: val,
+                                                    revert_saved_limit: restore_limit,
+                                                    revert_full_charge: false,
+                                                    revert_deadline_epoch: None,
+                                                    revert_remaining_secs: None,
+                                                },
+                                            ),
+                                        }
+                                    })
+                                    .drop_on_shutdown()
+                            });
+                            return;
+                        }
+                    }
+                    FullChargeDeadlineState::Active {
+                        remaining_secs,
+                        restore_limit,
+                    } if val >= 100 => {
+                        let deadline = cfg.full_charge_until_epoch;
+                        self.saved_limit = restore_limit;
+                        self.charge_limit = val;
+                        self.full_charge_active = true;
+                        self.full_charge_deadline_epoch = deadline;
+                        self.full_charge_remaining_secs = Some(remaining_secs);
+                        self.sync_limit_combo();
+                        if let Some(dl) = deadline {
+                            self.spawn_full_charge_watcher(dl, &sender);
+                        }
+                        let _ = sender.output(BatteryOutput::ChargeLimitChanged {
+                            limit: val,
+                            asusd_available: self.asusd_available,
+                        });
+                        return;
+                    }
+                    FullChargeDeadlineState::Active { .. } => {
+                        persist_full_charge_state(None, None);
+                    }
+                    FullChargeDeadlineState::Inactive => {}
+                }
+
                 self.charge_limit = val;
                 if val < 100 {
                     self.saved_limit = val;
                 }
                 self.full_charge_active = false;
+                self.full_charge_deadline_epoch = None;
+                self.full_charge_remaining_secs = None;
                 self.sync_limit_combo();
                 let _ = sender.output(BatteryOutput::ChargeLimitChanged {
                     limit: val,
@@ -595,6 +861,13 @@ impl Component for BatteryModel {
             }
             BatteryCommandOutput::ChargeLimitSet(val) => {
                 self.charge_limit = val;
+                if val >= 100
+                    && self.full_charge_active
+                    && let Some(deadline) = self.full_charge_deadline_epoch
+                    && self.timer_cancel.is_none()
+                {
+                    self.spawn_full_charge_watcher(deadline, &sender);
+                }
                 let _ = sender.output(BatteryOutput::ChargeLimitChanged {
                     limit: val,
                     asusd_available: self.asusd_available,
@@ -609,6 +882,8 @@ impl Component for BatteryModel {
                 revert_limit,
                 revert_saved_limit,
                 revert_full_charge,
+                revert_deadline_epoch,
+                revert_remaining_secs,
             } => {
                 if let Some(cancel) = self.timer_cancel.take() {
                     let _ = cancel.send(());
@@ -616,6 +891,17 @@ impl Component for BatteryModel {
                 self.charge_limit = revert_limit;
                 self.saved_limit = revert_saved_limit;
                 self.full_charge_active = revert_full_charge;
+                self.full_charge_deadline_epoch = revert_deadline_epoch;
+                self.full_charge_remaining_secs = revert_remaining_secs;
+                persist_full_charge_state(
+                    revert_deadline_epoch,
+                    revert_full_charge.then_some(revert_saved_limit),
+                );
+                if revert_full_charge
+                    && let Some(deadline) = revert_deadline_epoch
+                {
+                    self.spawn_full_charge_watcher(deadline, &sender);
+                }
                 self.sync_limit_combo();
                 let _ = sender.output(BatteryOutput::ChargeLimitChanged {
                     limit: revert_limit,
@@ -626,29 +912,16 @@ impl Component for BatteryModel {
             BatteryCommandOutput::Error(e) => {
                 let _ = sender.output(BatteryOutput::Error(e));
             }
+            BatteryCommandOutput::FullChargeTick(remaining_secs) => {
+                if self.full_charge_active {
+                    self.full_charge_remaining_secs = Some(remaining_secs);
+                }
+            }
             BatteryCommandOutput::TimerElapsed => {
-                let prev_limit = self.charge_limit;
-                let prev_saved = self.saved_limit;
-                self.full_charge_active = false;
-                self.timer_cancel = None;
-                let restore = self.saved_limit;
-                self.charge_limit = restore;
-                self.sync_limit_combo();
-                sender.command(move |out, shutdown| {
-                    shutdown
-                        .register(async move {
-                            match dbus::set_charge_limit(restore).await {
-                                Ok(val) => out.emit(BatteryCommandOutput::ChargeLimitSet(val)),
-                                Err(error) => out.emit(BatteryCommandOutput::ChargeLimitError {
-                                    error,
-                                    revert_limit: prev_limit,
-                                    revert_saved_limit: prev_saved,
-                                    revert_full_charge: true,
-                                }),
-                            }
-                        })
-                        .drop_on_shutdown()
-                });
+                if !self.full_charge_active {
+                    return;
+                }
+                self.trigger_full_charge_revert(&sender);
             }
             BatteryCommandOutput::TelemetryRead(tel) => {
                 self.telemetry_summary = format_battery_summary(tel.as_ref());
@@ -683,11 +956,66 @@ mod tests {
             power_watts: Some(8.4),
             health_percent: Some(96.4),
             cycle_count: Some(42),
+            time_remaining_mins: None,
         };
         let summary = format_battery_summary(Some(&tel));
         assert!(summary.contains("79% (Not charging)"));
         assert!(summary.contains("8.4 W"));
         assert!(summary.contains("96%"));
         assert!(summary.contains("42"));
+
+        let discharging = BatteryTelemetry {
+            capacity_percent: Some(44),
+            status: Some("Discharging".to_string()),
+            power_watts: Some(6.0),
+            health_percent: Some(91.0),
+            cycle_count: Some(55),
+            time_remaining_mins: Some(300),
+        };
+        let dis_summary = format_battery_summary(Some(&discharging));
+        assert!(dis_summary.contains("5h 00m"));
+
+        let charging = BatteryTelemetry {
+            capacity_percent: Some(50),
+            status: Some("Charging".to_string()),
+            power_watts: Some(25.0),
+            health_percent: Some(91.0),
+            cycle_count: Some(55),
+            time_remaining_mins: Some(42),
+        };
+        let chg_summary = format_battery_summary(Some(&charging));
+        assert!(chg_summary.contains("42m"));
+    }
+
+    #[test]
+    fn test_evaluate_full_charge_deadline_and_subtitle() {
+        assert_eq!(
+            evaluate_full_charge_deadline(1000, None, Some(80)),
+            FullChargeDeadlineState::Inactive
+        );
+        assert_eq!(
+            evaluate_full_charge_deadline(1000, Some(2000), Some(60)),
+            FullChargeDeadlineState::Active {
+                remaining_secs: 1000,
+                restore_limit: 60,
+            }
+        );
+        assert_eq!(
+            evaluate_full_charge_deadline(2000, Some(2000), Some(80)),
+            FullChargeDeadlineState::Expired { restore_limit: 80 }
+        );
+        // Invalid/100 restore_limit falls back to 80
+        assert_eq!(
+            evaluate_full_charge_deadline(2500, Some(2000), Some(100)),
+            FullChargeDeadlineState::Expired { restore_limit: 80 }
+        );
+
+        let active_sub = format_full_charge_subtitle(Some(3600), 80);
+        assert!(active_sub.contains("80%"));
+        assert!(active_sub.contains("1h 00m"));
+        assert_eq!(
+            format_full_charge_subtitle(None, 80),
+            t!("battery_full_charge_subtitle").to_string()
+        );
     }
 }

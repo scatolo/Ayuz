@@ -16,9 +16,11 @@
 
 pub mod auto_backlight;
 pub mod backlight_idle;
+pub mod backlight_level;
 pub mod fn_key;
 mod kbd_dbus;
 
 pub use auto_backlight::AutoBacklightModel;
 pub use backlight_idle::BacklightIdleModel;
+pub use backlight_level::{BacklightLevelModel, BacklightLevelMsg};
 pub use fn_key::FnKeyModel;

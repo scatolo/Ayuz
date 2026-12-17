@@ -115,6 +115,9 @@ pub struct Profile {
     pub kbd_dim_active: bool,
     pub kbd_brighten_threshold: f64,
     pub kbd_dim_threshold: f64,
+    /// Optional keyboard backlight level (`None` = keep current, `Some(0..=max)` = apply level).
+    #[serde(default)]
+    pub kbd_brightness: Option<i32>,
     pub touchpad_active: bool,
     pub input_gestures_active: bool,
     pub input_fn_key_locked: bool,
@@ -211,6 +214,7 @@ impl Default for Profile {
             kbd_dim_active: false,
             kbd_brighten_threshold: 12.0,
             kbd_dim_threshold: 35.0,
+            kbd_brightness: None,
             touchpad_active: true,
             input_gestures_active: false,
             input_fn_key_locked: false,
@@ -267,6 +271,12 @@ pub struct AppConfig {
     pub ac_profile_id: Option<String>,
     #[serde(default)]
     pub battery_profile_id: Option<String>,
+    /// Unix epoch timestamp (seconds) until temporary 100% full-charge mode expires.
+    #[serde(default)]
+    pub full_charge_until_epoch: Option<u64>,
+    /// Saved non-100% charge limit to restore when temporary 100% full-charge mode expires.
+    #[serde(default)]
+    pub full_charge_restore_limit: Option<u8>,
 
     // ── Profile management ───────────────────────────────────────────────────
     #[serde(default)]
@@ -286,6 +296,8 @@ impl Default for AppConfig {
             power_auto_switch_enabled: false,
             ac_profile_id: None,
             battery_profile_id: None,
+            full_charge_until_epoch: None,
+            full_charge_restore_limit: None,
             active_profile_id: String::new(),
             profiles: vec![],
         }
@@ -439,6 +451,7 @@ mod tests {
         assert_eq!(profile.gnome_ambient_brightness, None);
         assert_eq!(profile.gnome_idle_dim, None);
         assert_eq!(profile.cpu_max_perf_pct, None);
+        assert_eq!(profile.kbd_brightness, None);
     }
 
     #[test]
@@ -451,6 +464,7 @@ mod tests {
             gnome_ambient_brightness: Some(true),
             gnome_idle_dim: Some(false),
             cpu_max_perf_pct: Some(65),
+            kbd_brightness: Some(2),
             ..Profile::default()
         };
 
@@ -461,6 +475,7 @@ mod tests {
         assert_eq!(parsed.gnome_ambient_brightness, Some(true));
         assert_eq!(parsed.gnome_idle_dim, Some(false));
         assert_eq!(parsed.cpu_max_perf_pct, Some(65));
+        assert_eq!(parsed.kbd_brightness, Some(2));
     }
 
     #[test]
@@ -477,6 +492,8 @@ mod tests {
         assert!(!cfg.power_auto_switch_enabled);
         assert_eq!(cfg.ac_profile_id, None);
         assert_eq!(cfg.battery_profile_id, None);
+        assert_eq!(cfg.full_charge_until_epoch, None);
+        assert_eq!(cfg.full_charge_restore_limit, None);
     }
 
     #[test]
@@ -486,6 +503,8 @@ mod tests {
             power_auto_switch_enabled: true,
             ac_profile_id: Some("ac1".to_string()),
             battery_profile_id: Some("bat1".to_string()),
+            full_charge_until_epoch: Some(1_800_000_000),
+            full_charge_restore_limit: Some(80),
             ..AppConfig::default()
         };
 
@@ -495,6 +514,8 @@ mod tests {
         assert!(parsed.power_auto_switch_enabled);
         assert_eq!(parsed.ac_profile_id.as_deref(), Some("ac1"));
         assert_eq!(parsed.battery_profile_id.as_deref(), Some("bat1"));
+        assert_eq!(parsed.full_charge_until_epoch, Some(1_800_000_000));
+        assert_eq!(parsed.full_charge_restore_limit, Some(80));
     }
 
     #[test]

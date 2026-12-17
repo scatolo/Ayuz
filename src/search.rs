@@ -237,6 +237,27 @@ static SEARCH_INDEX: &[SearchItem] = &[
     },
     // Keyboard
     SearchItem {
+        title_key: "kbd_level_group_title",
+        page_icon: "input-keyboard-symbolic",
+        page_title_key: "tab_keyboard",
+        page_name: "keyboard",
+        component_key: "backlight_level",
+    },
+    SearchItem {
+        title_key: "kbd_level_brightness_title",
+        page_icon: "input-keyboard-symbolic",
+        page_title_key: "tab_keyboard",
+        page_name: "keyboard",
+        component_key: "backlight_level",
+    },
+    SearchItem {
+        title_key: "kbd_level_preset_title",
+        page_icon: "input-keyboard-symbolic",
+        page_title_key: "tab_keyboard",
+        page_name: "keyboard",
+        component_key: "backlight_level",
+    },
+    SearchItem {
         title_key: "backlight_auto_on_title",
         page_icon: "input-keyboard-symbolic",
         page_title_key: "tab_keyboard",
@@ -352,6 +373,13 @@ static SEARCH_INDEX: &[SearchItem] = &[
     // Audio
     SearchItem {
         title_key: "volume_booster_title",
+        page_icon: "audio-headset-symbolic",
+        page_title_key: "tab_audio",
+        page_name: "audio",
+        component_key: "volume",
+    },
+    SearchItem {
+        title_key: "audio_mic_mute_title",
         page_icon: "audio-headset-symbolic",
         page_title_key: "tab_audio",
         page_name: "audio",

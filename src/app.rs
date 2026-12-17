@@ -36,7 +36,9 @@ use crate::components::home::{HomeModel, HomeMsg, HomeOutput};
 use crate::components::keyboard::auto_backlight::{AutoBacklightMsg, AutoBacklightOutput};
 use crate::components::keyboard::backlight_idle::BacklightIdleMsg;
 use crate::components::keyboard::fn_key::FnKeyMsg;
-use crate::components::keyboard::{AutoBacklightModel, BacklightIdleModel, FnKeyModel};
+use crate::components::keyboard::{
+    AutoBacklightModel, BacklightIdleModel, BacklightLevelModel, BacklightLevelMsg, FnKeyModel,
+};
 use crate::components::system::apu_mem::{ApuMemModel, ApuMemMsg, ApuMemOutput};
 use crate::components::system::armoury::{ArmouryModel, ArmouryMsg};
 use crate::components::system::battery::{BatteryModel, BatteryMsg, BatteryOutput};
@@ -325,6 +327,7 @@ pub struct AppModel {
     typing: Controller<TypingModel>,
     auto_backlight: Controller<AutoBacklightModel>,
     backlight_idle: Controller<BacklightIdleModel>,
+    backlight_level: Controller<BacklightLevelModel>,
     sound_modes: Controller<SoundModesModel>,
     volume_widget: Controller<VolumeModel>,
 }
@@ -478,6 +481,9 @@ impl AppModel {
         self.volume_widget.sender().emit(VolumeMsg::LoadProfile(p.volume));
 
         // Keyboard & input
+        self.backlight_level
+            .sender()
+            .emit(BacklightLevelMsg::LoadProfile(p.kbd_brightness));
         self.auto_backlight.sender().emit(AutoBacklightMsg::LoadProfile {
             brighten: p.kbd_brighten_active,
             dim: p.kbd_dim_active,
@@ -565,6 +571,7 @@ impl SimpleComponent for AppModel {
                 self.volume_widget.sender().emit(VolumeMsg::Refresh);
                 self.refresh_rate.sender().emit(RefreshRateMsg::Refresh);
                 self.oled_care.sender().emit(OledCareMsg::Refresh);
+                self.backlight_level.sender().emit(BacklightLevelMsg::Refresh);
                 self.battery.sender().emit(BatteryMsg::RefreshStats);
                 self.fan.sender().emit(FanMsg::RefreshTelemetry);
                 self.armoury.sender().emit(ArmouryMsg::Refresh);
@@ -834,6 +841,7 @@ impl SimpleComponent for AppModel {
                 AutoBacklightOutput::AmbientChanged => AppMsg::AmbientBacklightChanged,
             });
         let backlight_idle = launch_component!(BacklightIdleModel, sender);
+        let backlight_level = launch_component!(BacklightLevelModel, sender);
         let sound_modes = launch_component!(SoundModesModel, sender);
         let volume_widget = launch_component!(VolumeModel, sender);
 
@@ -1003,6 +1011,7 @@ impl SimpleComponent for AppModel {
             typing,
             auto_backlight,
             backlight_idle,
+            backlight_level,
             sound_modes,
             volume_widget,
         };
@@ -1028,6 +1037,7 @@ impl SimpleComponent for AppModel {
         let typing_widget = model.typing.widget();
         let auto_backlight_widget = model.auto_backlight.widget();
         let backlight_idle_widget = model.backlight_idle.widget();
+        let backlight_level_widget = model.backlight_level.widget();
         let sound_modes_widget = model.sound_modes.widget();
         let volume_widget = model.volume_widget.widget();
 
@@ -1067,6 +1077,7 @@ impl SimpleComponent for AppModel {
         animatrix_page.add(animatrix_widget);
 
         let keyboard_page = adw::PreferencesPage::new();
+        keyboard_page.add(backlight_level_widget);
         keyboard_page.add(auto_backlight_widget);
         keyboard_page.add(backlight_idle_widget);
         keyboard_page.add(fn_key_widget);
@@ -1133,6 +1144,10 @@ impl SimpleComponent for AppModel {
                 "backlight_idle",
                 backlight_idle_widget.clone().upcast::<gtk4::Widget>(),
             ),
+            (
+                "backlight_level",
+                backlight_level_widget.clone().upcast::<gtk4::Widget>(),
+            ),
             ("fn_key", fn_key_widget.clone().upcast::<gtk4::Widget>()),
             ("gestures", gestures_widget.clone().upcast::<gtk4::Widget>()),
             ("numberpad", numberpad_widget.clone().upcast::<gtk4::Widget>()),
@@ -1186,6 +1201,7 @@ impl SimpleComponent for AppModel {
         let vol_sender = model.volume_widget.sender().clone();
         let refresh_rate_sender = model.refresh_rate.sender().clone();
         let oled_care_sender = model.oled_care.sender().clone();
+        let backlight_level_sender = model.backlight_level.sender().clone();
         let battery_sender = model.battery.sender().clone();
         let fan_telemetry_sender = model.fan.sender().clone();
         let armoury_sender = model.armoury.sender().clone();
@@ -1198,6 +1214,9 @@ impl SimpleComponent for AppModel {
                 Some(name) if name == AppPage::Display.as_str() => {
                     refresh_rate_sender.emit(RefreshRateMsg::Refresh);
                     oled_care_sender.emit(OledCareMsg::Refresh);
+                }
+                Some(name) if name == AppPage::Keyboard.as_str() => {
+                    backlight_level_sender.emit(BacklightLevelMsg::Refresh);
                 }
                 Some(name) if name == AppPage::System.as_str() => {
                     battery_sender.emit(BatteryMsg::RefreshStats);
@@ -1322,6 +1341,7 @@ impl SimpleComponent for AppModel {
         let update_page_polling: Rc<dyn Fn()> = {
             let home_sender = model.home.sender().clone();
             let fan_sender = model.fan.sender().clone();
+            let volume_sender = model.volume_widget.sender().clone();
             let win_weak = root.downgrade();
             let stack_weak = content_stack.downgrade();
             let suppress = suppress_initial_present.clone();
@@ -1332,9 +1352,12 @@ impl SimpleComponent for AppModel {
                 let visible = win_weak.upgrade().is_some_and(|w| w.is_visible());
                 let active_page = stack_weak.upgrade().and_then(|s| s.visible_child_name());
                 let home_active = visible && active_page.as_deref() == Some(AppPage::Home.as_str());
+                let audio_active =
+                    visible && active_page.as_deref() == Some(AppPage::Audio.as_str());
                 let system_active =
                     visible && active_page.as_deref() == Some(AppPage::System.as_str());
                 home_sender.emit(HomeMsg::SetPollingActive(home_active));
+                volume_sender.emit(VolumeMsg::SetPollingActive(audio_active));
                 fan_sender.emit(FanMsg::SetPollingActive(system_active));
             })
         };

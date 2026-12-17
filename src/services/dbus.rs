@@ -131,6 +131,20 @@ pub async fn check_asusd_available() -> bool {
     }
 }
 
+/// Returns `true` if `org.freedesktop.UPower.PowerProfiles` (`tuned-ppd` or
+/// `power-profiles-daemon`) is active and reachable on the system bus.
+pub async fn check_power_profiles_available() -> bool {
+    let conn = match zbus::Connection::system().await {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if let Ok(proxy) = PowerProfilesProxy::new(&conn).await {
+        proxy.active_profile().await.is_ok()
+    } else {
+        false
+    }
+}
+
 /// Reads the current battery charge end-threshold from `asusd` (typically 80 or 100).
 pub async fn get_charge_limit() -> Result<u8, String> {
     let proxy = platform_proxy().await?;

@@ -42,6 +42,7 @@ pub const PROC_ACPI_LID_DIR: &str = "/proc/acpi/button/lid";
 pub const DEV_UINPUT: &str = "/dev/uinput";
 pub const DEV_INPUT_DIR: &str = "/dev/input";
 pub const PROC_BUS_INPUT_DEVICES: &str = "/proc/bus/input/devices";
+pub const SYS_MICMUTE_LED_BRIGHTNESS: &str = "/sys/class/leds/platform::micmute/brightness";
 
 /// Resolves the directory where AniMatrix GIF assets are stored.
 ///
@@ -267,6 +268,100 @@ pub struct BatteryTelemetry {
     pub power_watts: Option<f64>,
     pub health_percent: Option<f64>,
     pub cycle_count: Option<u32>,
+    pub time_remaining_mins: Option<u32>,
+}
+
+/// Formats a duration in minutes as `"< 1m"`, `"45m"`, or `"4h 58m"`.
+pub fn format_duration_hm(mins: u32) -> String {
+    if mins == 0 {
+        "< 1m".to_string()
+    } else if mins < 60 {
+        format!("{mins}m")
+    } else {
+        format!("{}h {:02}m", mins / 60, mins % 60)
+    }
+}
+
+/// Computes remaining discharge time or time to charge limit in minutes.
+///
+/// Rejects near-zero rates (`< min_rate_threshold`) and caps results at 99 hours.
+pub fn calculate_battery_eta_mins(
+    status: Option<&str>,
+    energy_now: Option<u64>,
+    energy_full: Option<u64>,
+    power_now: Option<u64>,
+    min_rate_threshold: u64,
+    charge_limit_pct: Option<u8>,
+) -> Option<u32> {
+    let rate = power_now.filter(|&p| p >= min_rate_threshold)?;
+    let now = energy_now?;
+
+    let hours = if status.is_some_and(|s| s.eq_ignore_ascii_case("discharging")) {
+        now as f64 / rate as f64
+    } else if status.is_some_and(|s| s.eq_ignore_ascii_case("charging")) {
+        let full = energy_full.filter(|&f| f > 0)?;
+        let limit = charge_limit_pct.unwrap_or(100).clamp(20, 100) as f64 / 100.0;
+        let target = (full as f64) * limit;
+        if target <= now as f64 {
+            return None;
+        }
+        (target - now as f64) / rate as f64
+    } else {
+        return None;
+    };
+
+    let mins = (hours * 60.0).round();
+    if !mins.is_finite() || mins < 0.0 || mins > (99 * 60) as f64 {
+        return None;
+    }
+    Some(mins as u32)
+}
+
+/// Computes integer disk usage percentage (`0..=100`) matching `df` (`used / (used + avail)`).
+pub fn calculate_disk_usage_percent(
+    total_blocks: u64,
+    free_blocks: u64,
+    avail_blocks: u64,
+) -> Option<u32> {
+    let used = total_blocks.saturating_sub(free_blocks);
+    let usable = used.saturating_add(avail_blocks);
+    if usable == 0 {
+        return None;
+    }
+    Some(((used as f64 / usable as f64) * 100.0).round().clamp(0.0, 100.0) as u32)
+}
+
+/// Reads filesystem disk usage percentage at `path` via `libc::statvfs` without forking `df`.
+pub fn read_disk_usage_percent(path: &Path) -> Option<u32> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = MaybeUninit::<libc::statvfs>::zeroed();
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    let st = unsafe { stat.assume_init() };
+    calculate_disk_usage_percent(st.f_blocks, st.f_bfree, st.f_bavail)
+}
+
+/// Reads root (`/`) filesystem disk usage percentage via `libc::statvfs`.
+pub fn read_root_disk_usage_percent() -> Option<u32> {
+    read_disk_usage_percent(Path::new("/"))
+}
+
+/// Reads the hardware microphone-mute LED state from `/sys/class/leds/platform::micmute/brightness`.
+pub fn read_micmute_led_state() -> Option<bool> {
+    read_micmute_led_state_in(Path::new(SYS_MICMUTE_LED_BRIGHTNESS))
+}
+
+/// Path-parameterized version of [`read_micmute_led_state`] for headless unit testing.
+pub fn read_micmute_led_state_in(path: &Path) -> Option<bool> {
+    read_trimmed(path)
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|v| v > 0)
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -289,31 +384,59 @@ pub fn parse_battery_dir(dir: &Path) -> BatteryTelemetry {
     let capacity_percent = read_trimmed(&dir.join("capacity")).and_then(|s| parse_battery_capacity(&s));
     let status = read_trimmed(&dir.join("status"));
 
-    let power_watts = if let Some(pw_uw) = read_i64(&dir.join("power_now")) {
-        Some(pw_uw.unsigned_abs() as f64 / 1_000_000.0)
-    } else if let (Some(curr_ua), Some(volt_uv)) = (
-        read_i64(&dir.join("current_now")),
-        read_u64(&dir.join("voltage_now")),
-    ) {
-        Some((curr_ua.unsigned_abs() as f64 * volt_uv as f64) / 1_000_000_000_000.0)
+    let raw_power_uw = read_i64(&dir.join("power_now")).map(|v| v.unsigned_abs());
+    let raw_current_ua = read_i64(&dir.join("current_now")).map(|v| v.unsigned_abs());
+    let voltage_uv = read_u64(&dir.join("voltage_now"));
+
+    let power_watts = if let Some(pw_uw) = raw_power_uw {
+        Some(pw_uw as f64 / 1_000_000.0)
+    } else if let (Some(curr_ua), Some(volt_uv)) = (raw_current_ua, voltage_uv) {
+        Some((curr_ua as f64 * volt_uv as f64) / 1_000_000_000_000.0)
     } else {
         None
     };
 
-    let health_percent = if let (Some(full), Some(design)) = (
-        read_u64(&dir.join("energy_full")),
-        read_u64(&dir.join("energy_full_design")),
-    ) && design > 0
+    let energy_now = read_u64(&dir.join("energy_now"));
+    let energy_full = read_u64(&dir.join("energy_full"));
+    let energy_full_design = read_u64(&dir.join("energy_full_design"));
+    let charge_now = read_u64(&dir.join("charge_now"));
+    let charge_full = read_u64(&dir.join("charge_full"));
+    let charge_full_design = read_u64(&dir.join("charge_full_design"));
+
+    let health_percent = if let (Some(full), Some(design)) = (energy_full, energy_full_design)
+        && design > 0
     {
         Some(((full as f64 / design as f64) * 100.0).clamp(0.0, 100.0))
-    } else if let (Some(full), Some(design)) = (
-        read_u64(&dir.join("charge_full")),
-        read_u64(&dir.join("charge_full_design")),
-    ) && design > 0
+    } else if let (Some(full), Some(design)) = (charge_full, charge_full_design)
+        && design > 0
     {
         Some(((full as f64 / design as f64) * 100.0).clamp(0.0, 100.0))
     } else {
         None
+    };
+
+    let charge_limit_pct = read_trimmed(&dir.join("charge_control_end_threshold"))
+        .and_then(|s| s.parse::<u8>().ok())
+        .filter(|&v| (20..=100).contains(&v));
+
+    let time_remaining_mins = if energy_now.is_some() && raw_power_uw.is_some() {
+        calculate_battery_eta_mins(
+            status.as_deref(),
+            energy_now,
+            energy_full,
+            raw_power_uw,
+            500_000,
+            charge_limit_pct,
+        )
+    } else {
+        calculate_battery_eta_mins(
+            status.as_deref(),
+            charge_now,
+            charge_full,
+            raw_current_ua,
+            50_000,
+            charge_limit_pct,
+        )
     };
 
     let cycle_count = read_trimmed(&dir.join("cycle_count")).and_then(|s| s.parse::<u32>().ok());
@@ -324,6 +447,7 @@ pub fn parse_battery_dir(dir: &Path) -> BatteryTelemetry {
         power_watts,
         health_percent,
         cycle_count,
+        time_remaining_mins,
     }
 }
 
@@ -370,6 +494,7 @@ pub fn read_battery_telemetry_in(base_dir: &Path) -> Option<BatteryTelemetry> {
     };
 
     let cycle_count = entries.iter().find_map(|e| e.cycle_count);
+    let time_remaining_mins = entries.iter().find_map(|e| e.time_remaining_mins);
 
     Some(BatteryTelemetry {
         capacity_percent,
@@ -377,6 +502,7 @@ pub fn read_battery_telemetry_in(base_dir: &Path) -> Option<BatteryTelemetry> {
         power_watts,
         health_percent,
         cycle_count,
+        time_remaining_mins,
     })
 }
 
@@ -1604,5 +1730,151 @@ cpu1 71 0 89 118089 151 12 2 0 0 0
         );
         assert_eq!(format_fan_rpm_card(&tel), "0 RPM");
         assert_eq!(format_fan_rpm_summary(&tel).as_deref(), Some("CPU: 0 RPM"));
+    }
+
+    #[test]
+    fn test_format_duration_hm() {
+        assert_eq!(format_duration_hm(0), "< 1m");
+        assert_eq!(format_duration_hm(45), "45m");
+        assert_eq!(format_duration_hm(60), "1h 00m");
+        assert_eq!(format_duration_hm(65), "1h 05m");
+        assert_eq!(format_duration_hm(300), "5h 00m");
+    }
+
+    #[test]
+    fn test_calculate_battery_eta_mins() {
+        // Discharging: 30 Wh / 6 W = 5h = 300 mins
+        assert_eq!(
+            calculate_battery_eta_mins(
+                Some("Discharging"),
+                Some(30_000_000),
+                Some(68_000_000),
+                Some(6_000_000),
+                500_000,
+                Some(80),
+            ),
+            Some(300)
+        );
+
+        // Charging to 80% threshold: (0.8 * 70_000_000 - 28_000_000) / 28_000_000 = 1h = 60 mins
+        assert_eq!(
+            calculate_battery_eta_mins(
+                Some("Charging"),
+                Some(28_000_000),
+                Some(70_000_000),
+                Some(28_000_000),
+                500_000,
+                Some(80),
+            ),
+            Some(60)
+        );
+
+        // Charging already at/above 80% target -> None
+        assert_eq!(
+            calculate_battery_eta_mins(
+                Some("Charging"),
+                Some(56_000_000),
+                Some(70_000_000),
+                Some(10_000_000),
+                500_000,
+                Some(80),
+            ),
+            None
+        );
+
+        // Low-watt noise (< 0.5 W), Not charging, > 99h -> None
+        assert_eq!(
+            calculate_battery_eta_mins(
+                Some("Discharging"),
+                Some(30_000_000),
+                Some(70_000_000),
+                Some(400_000),
+                500_000,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            calculate_battery_eta_mins(
+                Some("Not charging"),
+                Some(30_000_000),
+                Some(70_000_000),
+                Some(10_000_000),
+                500_000,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            calculate_battery_eta_mins(
+                Some("Discharging"),
+                Some(100_000_000),
+                Some(100_000_000),
+                Some(600_000),
+                500_000,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_battery_telemetry_eta_energy_and_charge_fallback() {
+        let mock = TempMockDir::new("bat_eta_energy");
+        let bat0 = mock.path.join("BAT0");
+        fs::create_dir_all(&bat0).unwrap();
+        fs::write(bat0.join("type"), "Battery\n").unwrap();
+        fs::write(bat0.join("capacity"), "44\n").unwrap();
+        fs::write(bat0.join("status"), "Discharging\n").unwrap();
+        fs::write(bat0.join("energy_now"), "30000000\n").unwrap();
+        fs::write(bat0.join("energy_full"), "68526000\n").unwrap();
+        fs::write(bat0.join("power_now"), "6000000\n").unwrap();
+        fs::write(bat0.join("charge_control_end_threshold"), "80\n").unwrap();
+
+        let tel = read_battery_telemetry_in(&mock.path).expect("BAT0 present");
+        assert_eq!(tel.time_remaining_mins, Some(300));
+
+        // Charge/current fallback
+        let mock_ch = TempMockDir::new("bat_eta_charge");
+        let bat1 = mock_ch.path.join("BAT0");
+        fs::create_dir_all(&bat1).unwrap();
+        fs::write(bat1.join("type"), "Battery\n").unwrap();
+        fs::write(bat1.join("capacity"), "40\n").unwrap();
+        fs::write(bat1.join("status"), "Charging\n").unwrap();
+        fs::write(bat1.join("charge_now"), "2000000\n").unwrap();
+        fs::write(bat1.join("charge_full"), "5000000\n").unwrap();
+        fs::write(bat1.join("current_now"), "2000000\n").unwrap();
+        fs::write(bat1.join("voltage_now"), "12000000\n").unwrap();
+        fs::write(bat1.join("charge_control_end_threshold"), "80\n").unwrap();
+
+        let tel_ch = read_battery_telemetry_in(&mock_ch.path).expect("BAT0 present");
+        // target = 0.8 * 5_000_000 = 4_000_000; delta = 2_000_000 at 2_000_000 uA -> 60m
+        assert_eq!(tel_ch.time_remaining_mins, Some(60));
+    }
+
+    #[test]
+    fn test_calculate_and_read_disk_usage_percent() {
+        assert_eq!(calculate_disk_usage_percent(1000, 600, 600), Some(40));
+        // Reserved blocks: total=1000, free=500, avail=400 -> used=500, usable=900 -> 56%
+        assert_eq!(calculate_disk_usage_percent(1000, 500, 400), Some(56));
+        assert_eq!(calculate_disk_usage_percent(1000, 0, 0), Some(100));
+        assert_eq!(calculate_disk_usage_percent(0, 0, 0), None);
+        assert!(read_disk_usage_percent(Path::new("/")).is_some_and(|p| p <= 100));
+    }
+
+    #[test]
+    fn test_read_micmute_led_state_in() {
+        let mock = TempMockDir::new("micmute_led");
+        let led = mock.path.join("brightness");
+        assert_eq!(read_micmute_led_state_in(&led), None);
+
+        fs::write(&led, "0\n").unwrap();
+        assert_eq!(read_micmute_led_state_in(&led), Some(false));
+
+        fs::write(&led, "1\n").unwrap();
+        assert_eq!(read_micmute_led_state_in(&led), Some(true));
+
+        fs::write(&led, "invalid\n").unwrap();
+        assert_eq!(read_micmute_led_state_in(&led), None);
     }
 }

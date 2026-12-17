@@ -6,7 +6,7 @@ Repository guidance for coding agents and contributors working on **Ayuz** (`sca
 
 ## 1. Fork Identity & Target Scope
 
-- **Fork**: `scatolo/Ayuz` (downstream fork of `Traciges/Ayuz`), package version `1.2.3` (`Cargo.toml`), Rust `edition = "2024"`, license `GPL-3.0-or-later`.
+- **Fork**: `scatolo/Ayuz` (downstream fork of `Traciges/Ayuz`), package version `1.4.0` (`Cargo.toml`), Rust `edition = "2024"`, license `GPL-3.0-or-later`.
 - **Primary Fork Target**: **ASUS Zenbook 14 OLED (UX3405CA)** running **Fedora 44 / 45 · GNOME (Wayland)**.
 - **Upstream Target Retained**: **ASUS Zenbook S16** running **Fedora 43 · KDE Plasma (Wayland)** (and COSMIC where supported).
 - **Explicit Scope Boundaries**:
@@ -108,11 +108,14 @@ Note: `Cargo.toml` `[package].repository`, the sidebar GitHub button in `src/app
 | --- | --- |
 | `src/main.rs` | Tracing init, config & locale loading, `--toggle-numberpad` / `--hidden` CLI arg stripping before GTK4, `adw::init()`, CSS (`assets/style.css`) & `RelmApp` startup (`de.guido.ayuz`). |
 | `src/app.rs` | `AppModel` (`adw::NavigationSplitView` + `adw::ViewStack`), `distribute_profile()`, `widget_map` for search scroll-to-widget, abstract Unix socket listener (`\0ayuz-numberpad`), `fan_hotkey` task spawn, ASUS key hint / language & autostart / migration groups. |
-| `src/sys_paths.rs` | Sysfs/proc constants, `anime_assets_dir()`, dynamic `/sys/class/power_supply/*` battery discovery (`find_battery_capacity_paths*`), dynamic `/sys/class/hwmon` CPU temp lookup (`coretemp`, `k10temp`, `zenpower`, `*cpu*`) with `thermal_zone0` fallback. |
+| `src/sys_paths.rs` | Sysfs/proc/statvfs constants & helpers: `anime_assets_dir()`, dynamic `/sys/class/power_supply/*` battery & ETA telemetry, `acpi_fan` + `asus` RPM, `coretemp` CPU temp, `libc::statvfs` disk usage, `platform::micmute` LED state. |
 | `src/search.rs` | Sidebar `NAV_ITEMS` / `sorted_nav_items()` and `SEARCH_INDEX` + animated scroll-to-widget (`scroll_to_widget`). |
 | `src/tray.rs` | `ksni::Tray` system tray icon (`assets/trayicon.png`) and Show/Exit menu. |
 | `src/autostart.rs` | Manages `~/.config/autostart/de.guido.ayuz.desktop` with `Exec=ayuz --hidden`. |
-| `src/services/config.rs` | `AppConfig` & `Profile` JSON persistence at `~/.config/ayuz/config.json` (`ProjectDirs::from("", "", "ayuz")`). |
+| `src/services/config.rs` | `AppConfig` & `Profile` JSON persistence at `~/.config/ayuz/config.json` (`ProjectDirs::from("", "", "ayuz")`), including persistent 24h full-charge deadline. |
+| `src/services/cpu_tuning.rs` | Safe Intel P-State `max_perf_pct` ceiling (`30..=100%`) per profile using `systemd-tmpfiles` (`input` group). |
+| `src/services/power_auto.rs` | Automatic AC ↔ Battery profile switching via `org.freedesktop.UPower.OnBattery`. |
+| `src/services/gnome_display.rs` | Internal display refresh-rate discovery & switching (`Mutter.DisplayConfig` on GNOME, `kscreen-doctor` on KDE). |
 | `src/services/migration.rs` | Legacy `~/.config/asus-hub/config.json` detection and migration prompts. |
 | `src/services/commands.rs` | `run_command_blocking`, `&'static str`-guarded `pkexec_read_file` / `pkexec_write_sysfs`, `which_exists`, `resolve_qdbus_path`, `is_kde_desktop` / `is_gnome_desktop` / `is_cosmic_desktop`. |
 | `src/services/dbus.rs` | `zbus` system-bus proxies for `xyz.ljones.Asusd` (`Platform`, `FanProfile`, charge limit, `AsusArmoury` `apu_mem`, `Aura` discovery/control), `org.freedesktop.UPower.PowerProfiles` (`ActiveProfile` sync), and `org.supergfxctl.Daemon` (`GfxMode`). |
@@ -126,11 +129,11 @@ Note: `Cargo.toml` `[package].repository`, the sidebar GitHub button in `src/app
 | `src/services/numberpad.rs`, `numberpad_layouts.rs`, `numberpad_pointer.rs` | In-process ASUS NumberPad I2C (`0x15` / `0x38`) LED packet + `uinput` keycode emitter + `PointerRelay`. `for_product()` maps `UX3405`, `UM3402`, `B3302` to `UX3405MA_5X4` and defaults to `UNIVERSAL_4X4`. |
 | `src/services/fan_hotkey.rs` | Listens for ASUS WMI fan keycodes (`204`, `425`, `467`, `482`) and emits `FanMsg::CycleFromHotkey`. |
 | `src/components/widgets.rs`, `home.rs` | Shared `DaemonWarningLabel` template and `HomeModel` (DMI/kernel info, serial reveal via `pkexec`, battery/CPU/RAM/disk metrics, profile cards). |
-| `src/components/display/` | `oled_dimming.rs` (KDE `kscreen-doctor`), `target_mode.rs` (KDE KWin `diminactive`), `oled_care.rs` (KDE `kwriteconfig6` pixel refresh + KDE/COSMIC panel autohide/transparency), `cosmic_panel.rs`, `color_gamut.rs` (KDE-only), `helpers.rs`. |
-| `src/components/keyboard/` | `auto_backlight.rs` (`iio-sensor-proxy` + `logind` lock check), `backlight_idle.rs` (`swayidle` + UPower D-Bus), `fn_key.rs` (`pkexec grubby` `asus_wmi.fnlock_default`). |
+| `src/components/display/` | `refresh_rate.rs` (GNOME/KDE Hz switching), `oled_dimming.rs` (KDE `kscreen-doctor`), `target_mode.rs` (KDE KWin `diminactive`), `oled_care.rs` (GNOME `gsettings` + KDE/COSMIC panel controls), `cosmic_panel.rs`, `color_gamut.rs` (KDE-only), `helpers.rs`. |
+| `src/components/keyboard/` | `backlight_level.rs` (manual + per-profile brightness via UPower D-Bus), `auto_backlight.rs` (`iio-sensor-proxy` + `logind` lock check), `backlight_idle.rs` (GNOME `Mutter.IdleMonitor` / `swayidle` + UPower D-Bus), `fn_key.rs` (`pkexec grubby` `asus_wmi.fnlock_default`). |
 | `src/components/aura/`, `animatrix/` | Dynamic `asusd` Aura RGB device pages (`aura_page.rs`, `aura_device.rs`) and AniMatrix LED matrix controls + GIF gallery (`animatrix.rs`). |
 | `src/components/touchpad/` | `touchpad.rs` (10s auto-revert safety timer), `numberpad.rs`, `gestures.rs` (requires `playerctl`; brightness gate satisfied on GNOME/KDE or `brightnessctl`), `typing.rs`. |
-| `src/components/audio/`, `system/` | `volume.rs` (`wpctl` + `pactl subscribe` with `wpctl` polling fallback), `sound_modes.rs` (`easyeffects`, auto-detecting 7.x vs 8.x preset dirs and service flags), `battery.rs` (`asusd` charge limit + `/sys/power/mem_sleep`), `fan.rs` + `fan_osd.rs` (`gtk4-layer-shell` with regular window fallback), `gpu.rs` (`supergfxctl`), `apu_mem.rs` (`asusd`). |
+| `src/components/audio/`, `system/` | `volume.rs` (`wpctl` sink + `@DEFAULT_AUDIO_SOURCE@` mic mute + `pactl subscribe` / visibility-gated `wpctl` polling), `sound_modes.rs` (`easyeffects`, auto-detecting 7.x vs 8.x preset dirs and service flags), `battery.rs` (`asusd` charge limit, persistent 24h deadline, ETA, `/sys/power/mem_sleep`), `fan.rs` + `fan_osd.rs` (`gtk4-layer-shell` / regular window fallback + `max_perf_pct`), `armoury.rs`, `diagnostics.rs` (live checks + copyable report), `gpu.rs` (`supergfxctl`), `apu_mem.rs` (`asusd`). |
 | `locales/` | `en.yml`, `de.yml`, `it.yml`, `pt-br.yml` (`rust-i18n`, fallback `"en"`). |
 | `packaging/`, `.github/workflows/` | `.desktop` files, AppStream metainfo (`de.guido.ayuz.metainfo.xml`), `udev/99-ayuz-numberpad.rules`, `release.yml`, plus root `dist-workspace.toml` and `flake.nix`. |
 | `assets/` | `style.css`, `trayicon.png`, `img/`, `icm/`, `presets/` (EasyEffects), `anime/` (AniMatrix GIFs/images). |
